@@ -3,12 +3,18 @@
 chi_j / V = p1 - 3 pE + 3 pF - pC, each term an exact finite recursion over the
 multinomial atoms (8 categories). Companion of cascade_genus.py (2D); see the
 appendix of the J. Phys. A paper.
+
+Precision: as in cascade_genus.py. States are integer count vectors, so no two
+atoms can be confused; the test rho > nu is made once per count vector on its
+double-precision log-density, and the probabilities are accumulated in double
+precision. `exact=True` runs everything in rational arithmetic (`at_density`).
 """
-from math import factorial, comb
+from fractions import Fraction
+from math import comb
 import numpy as np
+from cascade_genus import rational_weights, count_vectors, _log_density, _multinomial, _gap_midpoints
 
 N = 8
-_DEC = 9
 
 
 def log_increments(weights):
@@ -19,22 +25,10 @@ def log_increments(weights):
 
 
 def atoms(C, m):
-    pos, pr, fm, counts = [], [], factorial(m), [0] * N
-
-    def rec(i, left):
-        if i == N - 1:
-            counts[i] = left
-            p = fm
-            for c in counts:
-                p //= factorial(c)
-            pos.append(sum(c * ci for c, ci in zip(counts, C) if c > 0))   # zero weight: -inf only if dealt
-            pr.append(p / N ** m)
-            return
-        for c in range(left + 1):
-            counts[i] = c
-            rec(i + 1, left - c)
-    rec(0, m)
-    return np.array(pos), np.array(pr)
+    """Exact (position, probability) atoms of the m-level log-density, one per count vector."""
+    ks = count_vectors(m, N)
+    return (np.array([_log_density(k, C) for k in ks]),      # zero weight: -inf only if dealt
+            np.array([_multinomial(k) / N ** m for k in ks]))
 
 
 def _e4(s):
@@ -48,79 +42,111 @@ def _e4(s):
 
 
 class GenusTheory3D:
-    def __init__(self, weights, J):
-        self.C = tuple(log_increments(weights))
-        self.J = J
-        self.ac = {m: atoms(np.array(self.C), m) for m in range(J + 1)}
+    """Exact evaluator of p1, pE, pF, pC and chi/V at depth J."""
 
-    def gap_thresholds(self, lo=-np.inf, hi=np.inf, n_max=None):
-        u = np.unique(np.round(np.sort(self.ac[self.J][0]), _DEC))
-        mids = 0.5 * (u[:-1] + u[1:])
-        mids = mids[(mids >= lo) & (mids <= hi)]
-        if n_max is not None and len(mids) > n_max:
-            mids = mids[np.linspace(0, len(mids) - 1, n_max).round().astype(int)]
-        return mids
+    def __init__(self, weights, J, exact=False):
+        self.J, self.exact = J, exact
+        self.C = tuple(log_increments(weights))
+        self.ac = {m: atoms(self.C, m) for m in range(J + 1)}
+        # count vectors are packed into one integer, radix J+1 (no carry: counts sum to <= J)
+        self._child = tuple((J + 1) ** i for i in range(N))
+        code = lambda k: sum(ki * b for ki, b in zip(k, self._child))
+        q = Fraction if exact else (lambda a, b: a / b)
+        self._q = q
+        self._atoms = {m: [(code(k), q(_multinomial(k), N ** m)) for k in count_vectors(m, N)]
+                       for m in range(J + 1)}
+        ks = count_vectors(J, N)
+        self._codes = [code(k) for k in ks]
+        self._logrho = [_log_density(k, self.C) for k in ks]
+        if exact:
+            g = [N * p for p in rational_weights(weights)]
+            self._rho = []
+            for k in ks:
+                r = Fraction(1)
+                for ki, gi in zip(k, g):
+                    r *= gi ** ki
+                self._rho.append(r)
+
+    def gap_thresholds(self, lo=-np.inf, hi=np.inf, n_max=None, min_gap=1e-9):
+        """Midpoints (in ln nu) of the gaps wider than min_gap between consecutive atoms of
+        the level-J law; see GenusTheory.gap_thresholds. For the weights of the paper's
+        appendix, where 0.05 x 0.21 = 0.07 x 0.15, the default skips the rounding-noise
+        gaps between coincident atoms."""
+        return _gap_midpoints(self._logrho, lo, hi, n_max, min_gap)
 
     def __call__(self, t):
-        C, ac, J = self.C, self.ac, self.J
+        """Evaluate at log-density threshold t (= ln nu, unit-mean density)."""
+        return self._evaluate({c: x > t for c, x in zip(self._codes, self._logrho)})
+
+    def at_density(self, nu):
+        """Evaluate at density threshold nu in rational arithmetic (needs exact=True)."""
+        if not self.exact:
+            raise ValueError('at_density needs GenusTheory3D(..., exact=True)')
+        nu = Fraction(nu)
+        return self._evaluate({c: r > nu for c, r in zip(self._codes, self._rho)})
+
+    def _evaluate(self, on):
+        """p1, pE, pF, pC, chi for the excursion set given as {count-vector code: bool}."""
+        child, at, J, q = self._child, self._atoms, self.J, self._q
+        one, zero = q(1, 1), q(0, 1)
         memo = {}
 
-        def ev(f, x):
-            key = (f, round(x, _DEC))
+        def ev(f, x):                       # f: functional tree, x: count-vector code
+            key = (f, x)
             if key in memo:
                 return memo[key]
             op = f[0]
             if op == 'psi':
-                v = 1.0 if x > t else 0.0
+                v = one if on[x] else zero
             elif op == 'S':
-                pos, pr = ac[f[1]]
-                v = sum(p * ev(f[2], x + a) for a, p in zip(pos, pr))
+                g = f[2]
+                v = sum(p * ev(g, x + a) for a, p in at[f[1]])
             elif op == 'P1':
-                v = sum(ev(f[1], x + c) for c in C) / N
+                v = sum(ev(f[1], x + c) for c in child) / N
             elif op == 'P2':
-                s = [ev(f[1], x + c) for c in C]
+                s = [ev(f[1], x + c) for c in child]
                 S = sum(s)
                 v = (S * S - sum(u * u for u in s)) / (N * (N - 1))
             elif op == 'P4':
-                v = _e4([ev(f[1], x + c) for c in C]) / comb(N, 4)
+                v = _e4([ev(f[1], x + c) for c in child]) / comb(N, 4)
             elif op == 'F8':
-                v = 1.0
-                for c in C:
+                v = one
+                for c in child:
                     v *= ev(f[1], x + c)
             memo[key] = v
             return v
 
         def inner(k, g):
-            pos, pr = ac[k]
-            return sum(p * ev(g, a) for a, p in zip(pos, pr))
+            return sum(p * ev(g, a) for a, p in at[k])
 
         def wrapS(m, g):
             return ('S', m, g) if m > 0 else g
 
         def G(j, g):
             dn = 2 ** j - 1
-            return sum((2 ** k / dn) * inner(k, ('P2', wrapS(j - 1 - k, g))) for k in range(j))
+            return sum(q(2 ** k, dn) * inner(k, ('P2', wrapS(j - 1 - k, g))) for k in range(j))
 
         def pe_po(j):
             L = 2 ** j
-            return (L // 2) / (L - 1), (L // 2 - 1) / (L - 1)
+            return q(L // 2, L - 1), q(L // 2 - 1, L - 1)
 
         def F(j, g):
             if j == 1:
-                return ev(('P4', g), 0.0)
+                return ev(('P4', g), 0)
             pe, po = pe_po(j)
             return pe * pe * inner(j - 1, ('P4', g)) + 2 * pe * po * G(j - 1, ('P2', g)) + po * po * F(j - 1, ('P1', g))
 
         def Cb(j, g):
             if j == 1:
-                return ev(('F8', g), 0.0)
+                return ev(('F8', g), 0)
             pe, po = pe_po(j)
             return (pe ** 3 * inner(j - 1, ('F8', g)) + 3 * pe * pe * po * G(j - 1, ('P4', g))
                     + 3 * pe * po * po * F(j - 1, ('P2', g)) + po ** 3 * Cb(j - 1, ('P1', g)))
 
-        posJ, prJ = ac[J]
         psi = ('psi',)
-        p1 = float(prJ[posJ > t].sum())
+        p1 = sum(p for a, p in at[J] if on[a])
+        if not self.exact:
+            p1 = float(p1)
         pE, pF, pC = G(J, psi), F(J, psi), Cb(J, psi)
         return p1, pE, pF, pC, p1 - 3 * pE + 3 * pF - pC
 
